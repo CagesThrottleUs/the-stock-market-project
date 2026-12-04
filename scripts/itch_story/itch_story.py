@@ -269,6 +269,129 @@ class Header:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StockDirectory:
+    """The reference data a Stock Directory (R) message gives one symbol for the day."""
+
+    locate: int  # offset 1, 2 bytes: from the header
+    symbol: str  # offset 11, 8 bytes
+    market: str  # offset 19
+    status: str  # offset 20: Financial Status Indicator
+    round_lot: int  # offset 21, 4 bytes
+    round_lots_only: str  # offset 25
+    issue_class: str  # offset 26
+    sub_type: str  # offset 27, 2 bytes
+    authenticity: str  # offset 29
+    sho_threshold: str  # offset 30
+    ipo: str  # offset 31
+    luld_tier: str  # offset 32
+    etp: str  # offset 33
+    leverage: int  # offset 34, 4 bytes: ETP Leverage Factor
+    inverse: str  # offset 38
+
+    @classmethod
+    def decode(cls, locate: int, msg: memoryview) -> StockDirectory:
+        """Read and check every field after the header, in message order."""
+        symbol = read_alpha(msg, 11, 8)
+        if not symbol:
+            raise StoryError(f"locate {locate} has an empty symbol")
+        entry = cls(
+            locate=locate,
+            symbol=symbol,
+            market=check_code("Market Category", read_code(msg, 19), MARKET_CATEGORIES),
+            status=check_code(
+                "Financial Status Indicator", read_code(msg, 20), FINANCIAL_STATUSES
+            ),
+            round_lot=read_be(msg, 21, 4),
+            round_lots_only=check_code(
+                "Round Lots Only", read_code(msg, 25), {"Y", "N"}
+            ),
+            issue_class=check_code(
+                "Issue Classification", read_code(msg, 26), ISSUE_CLASSIFICATIONS
+            ),
+            sub_type=check_code(
+                "Issue Sub-Type", read_alpha(msg, 27, 2), ISSUE_SUB_TYPES
+            ),
+            authenticity=check_code("Authenticity", read_code(msg, 29), {"P", "T"}),
+            sho_threshold=check_code(
+                "Short Sale Threshold Indicator", read_code(msg, 30), YES_NO_NA
+            ),
+            ipo=check_code("IPO Flag", read_code(msg, 31), YES_NO_NA),
+            luld_tier=check_code(
+                "LULD Reference Price Tier", read_code(msg, 32), LULD_TIERS
+            ),
+            etp=check_code("ETP Flag", read_code(msg, 33), YES_NO_NA),
+            leverage=read_be(msg, 34, 4),
+            inverse=check_code("Inverse Indicator", read_code(msg, 38), {"Y", "N"}),
+        )
+        if entry.round_lot == 0:
+            raise StoryError(f"{symbol} has a round lot of 0 shares")
+        return entry
+
+    def fields(self) -> dict[str, object]:
+        """The log fields, in message order."""
+        return {
+            "symbol": self.symbol,
+            "market": self.market,
+            "status": self.status,
+            "round_lot": self.round_lot,
+            "round_lots_only": self.round_lots_only,
+            "class": self.issue_class,
+            "sub_type": self.sub_type,
+            "authenticity": self.authenticity,
+            "sho_threshold": self.sho_threshold,
+            "ipo": self.ipo,
+            "luld_tier": self.luld_tier,
+            "etp": self.etp,
+            "leverage": self.leverage,
+            "inverse": self.inverse,
+        }
+
+    def story(self) -> str:
+        story = [
+            f"{self.symbol} is locate {self.locate} today, listed on {MARKET_CATEGORIES[self.market]}."
+        ]
+        if self.market in NASDAQ_LISTED:
+            story.append(f"Nasdaq listing status: {FINANCIAL_STATUSES[self.status]}.")
+        lots = (
+            "only round lots are accepted"
+            if self.round_lots_only == "Y"
+            else "odd and mixed lots are accepted"
+        )
+        story.append(f"A round lot is {self.round_lot} shares; {lots}.")
+        story.append(
+            f"{ISSUE_CLASSIFICATIONS[self.issue_class]}, {ISSUE_SUB_TYPES[self.sub_type]}."
+        )
+        flag_notes = (
+            (
+                self.authenticity == "T",
+                "Test issue: firms trade it to check their systems end to end. Keep it off public displays and out of market analytics.",
+            ),
+            (
+                self.sho_threshold == "Y",
+                "On the Reg SHO threshold list: short sales that fail to settle must be closed out.",
+            ),
+            (self.ipo == "Y", "Set up as a new IPO."),
+        )
+        story.extend(note for applies, note in flag_notes if applies)
+        story.append(
+            f"LULD Tier {self.luld_tier}."
+            if self.luld_tier != " "
+            else "No LULD tier given."
+        )
+        if self.etp == "Y":
+            story.append(self.etp_note())
+        return " ".join(story)
+
+    def etp_note(self) -> str:
+        factor = (
+            f"leverage factor {self.leverage}"
+            if self.leverage
+            else "no leverage factor given"
+        )
+        return f"ETP, {factor}{', inverse' if self.inverse == 'Y' else ''}."
+
+
 class Story:
     """Decodes the message types we know and remembers what the day has shown so far."""
 
@@ -319,7 +442,13 @@ class Story:
         return {"event": code, "story": f"{name}. {story}"}
 
     def stock_directory(self, header: Header, msg: memoryview) -> dict[str, object]:
-        locate = header.stock_locate
+        self.check_new_locate(header.stock_locate)
+        entry = StockDirectory.decode(header.stock_locate, msg)
+        self.directory[entry.locate] = entry.symbol
+        return {**entry.fields(), "story": entry.story()}
+
+    def check_new_locate(self, locate: int) -> None:
+        """A Stock Directory hands out each locate once a day, starting at 1."""
         if locate == 0:
             raise StoryError(
                 "a Stock Directory message's Stock Locate starts at 1, got 0"
@@ -328,85 +457,6 @@ class Story:
             raise StoryError(
                 f"locate {locate} was already given to {self.directory[locate]!r} today"
             )
-        symbol = read_alpha(msg, 11, 8)
-        if not symbol:
-            raise StoryError(f"locate {locate} has an empty symbol")
-        market = check_code("Market Category", read_code(msg, 19), MARKET_CATEGORIES)
-        status = check_code(
-            "Financial Status Indicator", read_code(msg, 20), FINANCIAL_STATUSES
-        )
-        round_lot = read_be(msg, 21, 4)
-        round_lots_only = check_code("Round Lots Only", read_code(msg, 25), {"Y", "N"})
-        issue_class = check_code(
-            "Issue Classification", read_code(msg, 26), ISSUE_CLASSIFICATIONS
-        )
-        sub_type = check_code("Issue Sub-Type", read_alpha(msg, 27, 2), ISSUE_SUB_TYPES)
-        authenticity = check_code("Authenticity", read_code(msg, 29), {"P", "T"})
-        threshold = check_code(
-            "Short Sale Threshold Indicator", read_code(msg, 30), YES_NO_NA
-        )
-        ipo = check_code("IPO Flag", read_code(msg, 31), YES_NO_NA)
-        luld_tier = check_code(
-            "LULD Reference Price Tier", read_code(msg, 32), LULD_TIERS
-        )
-        etp = check_code("ETP Flag", read_code(msg, 33), YES_NO_NA)
-        leverage = read_be(msg, 34, 4)
-        inverse = check_code("Inverse Indicator", read_code(msg, 38), {"Y", "N"})
-        if round_lot == 0:
-            raise StoryError(f"{symbol} has a round lot of 0 shares")
-        self.directory[locate] = symbol
-
-        story = [
-            f"{symbol} is locate {locate} today, listed on {MARKET_CATEGORIES[market]}."
-        ]
-        if market in NASDAQ_LISTED:
-            story.append(f"Nasdaq listing status: {FINANCIAL_STATUSES[status]}.")
-        lots = (
-            "only round lots are accepted"
-            if round_lots_only == "Y"
-            else "odd and mixed lots are accepted"
-        )
-        story.append(f"A round lot is {round_lot} shares; {lots}.")
-        story.append(
-            f"{ISSUE_CLASSIFICATIONS[issue_class]}, {ISSUE_SUB_TYPES[sub_type]}."
-        )
-        if authenticity == "T":
-            story.append(
-                "Test issue: firms trade it to check their systems end to end. Keep it off public displays and out of market analytics."
-            )
-        if threshold == "Y":
-            story.append(
-                "On the Reg SHO threshold list: short sales that fail to settle must be closed out."
-            )
-        if ipo == "Y":
-            story.append("Set up as a new IPO.")
-        story.append(
-            f"LULD Tier {luld_tier}." if luld_tier != " " else "No LULD tier given."
-        )
-        if etp == "Y":
-            factor = (
-                f"leverage factor {leverage}"
-                if leverage
-                else "no leverage factor given"
-            )
-            story.append(f"ETP, {factor}{', inverse' if inverse == 'Y' else ''}.")
-        return {
-            "symbol": symbol,
-            "market": market,
-            "status": status,
-            "round_lot": round_lot,
-            "round_lots_only": round_lots_only,
-            "class": issue_class,
-            "sub_type": sub_type,
-            "authenticity": authenticity,
-            "sho_threshold": threshold,
-            "ipo": ipo,
-            "luld_tier": luld_tier,
-            "etp": etp,
-            "leverage": leverage,
-            "inverse": inverse,
-            "story": " ".join(story),
-        }
 
 
 def read_frame(buf: memoryview, pos: int) -> tuple[int, str | None]:
