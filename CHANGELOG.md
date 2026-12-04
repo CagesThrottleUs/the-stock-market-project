@@ -13,6 +13,12 @@ captures show. Locate codes change between days (AAPL is 24, then 37). Test issu
 156 executions). Market Category `M` appears even though the spec doesn't list it. A leverage factor of 0 means "not
 given", not "unleveraged". `R` messages interleave with Stock Trading Action (`H`), so the walk now stops at the first `H`.
 
+The scan-build gate in `scripts/pre-push.sh` now runs `alpha.cplusplus.InvalidatedIterator` (#27). That checker needs
+`-analyzer-config aggressive-binary-operation-simplification=true`. Without it the analyzer stopped with an error on
+every file, so nothing was analysed, and the gate still reported success. The option is now passed, and a planted
+use-after-`erase` is reported. The gate also fails when scan-build leaves a `failures/` directory, because
+`--status-bugs` only counts bugs, not files the analyzer couldn't analyse.
+
 ## 2026-11-25
 
 Started learning ITCH by walking the captures instead of reading the spec cover to cover (#24).

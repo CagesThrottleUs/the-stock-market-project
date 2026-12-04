@@ -193,10 +193,14 @@ run_scan_build() {
     return 1
   fi
 
-  # --status-bugs forces a non-zero exit code if bugs are found
+  # --status-bugs forces a non-zero exit code if bugs are found.
+  # alpha.cplusplus.InvalidatedIterator depends on IteratorModeling, which refuses to start unless
+  # aggressive-binary-operation-simplification is on. Without it the analyzer errors out on every
+  # file and still reports success (#27).
   if ! "$SCAN_BUILD" \
     --use-cc="$CC" \
     --use-c++="$CXX" \
+    -analyzer-config aggressive-binary-operation-simplification=true \
     -enable-checker optin.performance.Padding \
     -enable-checker cplusplus.Move \
     -enable-checker cplusplus.InnerPointer \
@@ -221,6 +225,15 @@ run_scan_build() {
       echo "📊 View the interactive complex bug path report here:"
       echo "   open $report_path"
     fi
+    return 1
+  fi
+
+  # --status-bugs ignores analyzer crashes and errors, and a file that failed was not analysed.
+  local failures
+  failures=$(find "$SCAN_BUILD_DIR/reports" -type d -name failures 2>/dev/null | head -n 1)
+  if [ -n "$failures" ]; then
+    echo "❌ The analyzer failed on some source files, so they were not analysed."
+    echo "   Details: $failures"
     return 1
   fi
   echo "✅ Static analysis passed."
