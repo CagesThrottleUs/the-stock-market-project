@@ -17,7 +17,7 @@ import argparse
 import mmap
 import sys
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -89,6 +89,114 @@ SYSTEM_EVENTS = {
 }
 DAILY_ORDER = list(SYSTEM_EVENTS)
 
+# Stock Directory code tables (spec 1.2.1 and Appendices D and E). " " is how the feed says "not available".
+MARKET_CATEGORIES = {
+    "Q": "Nasdaq Global Select Market",
+    "G": "Nasdaq Global Market",
+    "S": "Nasdaq Capital Market",
+    "N": "New York Stock Exchange (NYSE)",
+    "A": "NYSE American",
+    "P": "NYSE Arca",
+    "Z": "Cboe BZX (BATS Z)",
+    "V": "Investors' Exchange (IEX)",
+    "M": "an exchange the spec doesn't list (seen only on the test issue MTEST)",
+    " ": "no listing market given",
+}
+NASDAQ_LISTED = {"Q", "G", "S"}
+FINANCIAL_STATUSES = {
+    "N": "Normal",
+    "D": "Deficient",
+    "E": "Delinquent",
+    "Q": "Bankrupt",
+    "S": "Suspended",
+    "G": "Deficient and Bankrupt",
+    "H": "Deficient and Delinquent",
+    "J": "Delinquent and Bankrupt",
+    "K": "Deficient, Delinquent and Bankrupt",
+    "C": "Creations and/or Redemptions Suspended (ETP)",
+    " ": "not available (not Nasdaq-listed)",
+}
+ISSUE_CLASSIFICATIONS = {
+    "A": "American Depositary Share",
+    "B": "Bond",
+    "C": "Common Stock",
+    "F": "Depository Receipt",
+    "I": "144A",
+    "L": "Limited Partnership",
+    "N": "Notes",
+    "O": "Ordinary Share",
+    "P": "Preferred Stock",
+    "Q": "Other Securities",
+    "R": "Right",
+    "S": "Shares of Beneficial Interest",
+    "T": "Convertible Debenture",
+    "U": "Unit",
+    "V": "Units/Beneficial Interest",
+    "W": "Warrant",
+}
+ISSUE_SUB_TYPES = {
+    "A": "Preferred Trust Securities",
+    "AI": "Alpha Index ETNs",
+    "B": "Index Based Derivative",
+    "C": "Common Shares",
+    "CB": "Commodity Based Trust Shares",
+    "CF": "Commodity Futures Trust Shares",
+    "CL": "Commodity-Linked Securities",
+    "CM": "Commodity Index Trust Shares",
+    "CO": "Collateralized Mortgage Obligation",
+    "CT": "Currency Trust Shares",
+    "CU": "Commodity-Currency-Linked Securities",
+    "CW": "Currency Warrants",
+    "D": "Global Depositary Shares",
+    "E": "ETF-Portfolio Depositary Receipt",
+    "EG": "Equity Gold Shares",
+    "EI": "ETN-Equity Index-Linked Securities",
+    "EM": "NextShares Exchange Traded Managed Fund",
+    "EN": "Exchange Traded Notes",
+    "EU": "Equity Units",
+    "F": "HOLDRS",
+    "FI": "ETN-Fixed Income-Linked Securities",
+    "FL": "ETN-Futures-Linked Securities",
+    "G": "Global Shares",
+    "I": "ETF-Index Fund Shares",
+    "IR": "Interest Rate",
+    "IW": "Index Warrant",
+    "IX": "Index-Linked Exchangeable Notes",
+    "J": "Corporate Backed Trust Security",
+    "L": "Contingent Litigation Right",
+    "LL": "Limited Liability Company (LLC)",
+    "M": "Equity-Based Derivative",
+    "MF": "Managed Fund Shares",
+    "ML": "ETN-Multi-Factor Index-Linked Securities",
+    "MT": "Managed Trust Securities",
+    "N": "NY Registry Shares",
+    "O": "Open Ended Mutual Fund",
+    "P": "Privately Held Security",
+    "PP": "Poison Pill",
+    "PU": "Partnership Units",
+    "Q": "Closed-End Funds",
+    "R": "Reg-S",
+    "RC": "Commodity-Redeemable Commodity-Linked Securities",
+    "RF": "ETN-Redeemable Futures-Linked Securities",
+    "RT": "REIT",
+    "RU": "Commodity-Redeemable Currency-Linked Securities",
+    "S": "SEED",
+    "SC": "Spot Rate Closing",
+    "SI": "Spot Rate Intraday",
+    "T": "Tracking Stock",
+    "TC": "Trust Certificates",
+    "TU": "Trust Units",
+    "U": "Portal",
+    "V": "Contingent Value Right",
+    "W": "Trust Issued Receipts",
+    "WC": "World Currency Option",
+    "X": "Trust",
+    "Y": "Other",
+    "Z": "Not Applicable",
+}
+YES_NO_NA = {"Y", "N", " "}
+LULD_TIERS = {"1", "2", " "}
+
 
 class StoryError(Exception):
     """The capture contradicts what we have written down, or reaches something we haven't learnt yet."""
@@ -107,6 +215,19 @@ def read_be(buf: memoryview, offset: int, size: int) -> int:
 def read_alpha(buf: memoryview, offset: int, size: int) -> str:
     """Read an Alpha field: ASCII, left-justified and padded on the right with spaces."""
     return bytes(buf[offset : offset + size]).decode("ascii").rstrip(" ")
+
+
+def read_code(buf: memoryview, offset: int) -> str:
+    """Read a 1-byte Alpha code. Unlike read_alpha it keeps a space, because " " is a code ("not available")."""
+    return chr(buf[offset])
+
+
+def check_code(field: str, code: str, allowed: Collection[str]) -> str:
+    if code not in allowed:
+        raise StoryError(
+            f"{field} code {code!r} isn't in the spec. Read {SPEC} section 1.2.1."
+        )
+    return code
 
 
 def format_timestamp(ns: int) -> str:
@@ -153,10 +274,13 @@ class Story:
 
     def __init__(self) -> None:
         self.last_system_event: str | None = None
+        # Today's locate -> symbol, filled by Stock Directory messages. Later messages only carry the locate.
+        self.directory: dict[int, str] = {}
         self.tellers: dict[
             str, tuple[int, Callable[[Header, memoryview], dict[str, object]]]
         ] = {
             "S": (12, self.system_event),
+            "R": (39, self.stock_directory),
         }
 
     def tell(self, header: Header, msg: memoryview) -> dict[str, object]:
@@ -193,6 +317,96 @@ class Story:
         self.last_system_event = code
         name, story = SYSTEM_EVENTS[code]
         return {"event": code, "story": f"{name}. {story}"}
+
+    def stock_directory(self, header: Header, msg: memoryview) -> dict[str, object]:
+        locate = header.stock_locate
+        if locate == 0:
+            raise StoryError(
+                "a Stock Directory message's Stock Locate starts at 1, got 0"
+            )
+        if locate in self.directory:
+            raise StoryError(
+                f"locate {locate} was already given to {self.directory[locate]!r} today"
+            )
+        symbol = read_alpha(msg, 11, 8)
+        if not symbol:
+            raise StoryError(f"locate {locate} has an empty symbol")
+        market = check_code("Market Category", read_code(msg, 19), MARKET_CATEGORIES)
+        status = check_code(
+            "Financial Status Indicator", read_code(msg, 20), FINANCIAL_STATUSES
+        )
+        round_lot = read_be(msg, 21, 4)
+        round_lots_only = check_code("Round Lots Only", read_code(msg, 25), {"Y", "N"})
+        issue_class = check_code(
+            "Issue Classification", read_code(msg, 26), ISSUE_CLASSIFICATIONS
+        )
+        sub_type = check_code("Issue Sub-Type", read_alpha(msg, 27, 2), ISSUE_SUB_TYPES)
+        authenticity = check_code("Authenticity", read_code(msg, 29), {"P", "T"})
+        threshold = check_code(
+            "Short Sale Threshold Indicator", read_code(msg, 30), YES_NO_NA
+        )
+        ipo = check_code("IPO Flag", read_code(msg, 31), YES_NO_NA)
+        luld_tier = check_code(
+            "LULD Reference Price Tier", read_code(msg, 32), LULD_TIERS
+        )
+        etp = check_code("ETP Flag", read_code(msg, 33), YES_NO_NA)
+        leverage = read_be(msg, 34, 4)
+        inverse = check_code("Inverse Indicator", read_code(msg, 38), {"Y", "N"})
+        if round_lot == 0:
+            raise StoryError(f"{symbol} has a round lot of 0 shares")
+        self.directory[locate] = symbol
+
+        story = [
+            f"{symbol} is locate {locate} today, listed on {MARKET_CATEGORIES[market]}."
+        ]
+        if market in NASDAQ_LISTED:
+            story.append(f"Nasdaq listing status: {FINANCIAL_STATUSES[status]}.")
+        lots = (
+            "only round lots are accepted"
+            if round_lots_only == "Y"
+            else "odd and mixed lots are accepted"
+        )
+        story.append(f"A round lot is {round_lot} shares; {lots}.")
+        story.append(
+            f"{ISSUE_CLASSIFICATIONS[issue_class]}, {ISSUE_SUB_TYPES[sub_type]}."
+        )
+        if authenticity == "T":
+            story.append(
+                "Test issue: firms trade it to check their systems end to end. Keep it off public displays and out of market analytics."
+            )
+        if threshold == "Y":
+            story.append(
+                "On the Reg SHO threshold list: short sales that fail to settle must be closed out."
+            )
+        if ipo == "Y":
+            story.append("Set up as a new IPO.")
+        story.append(
+            f"LULD Tier {luld_tier}." if luld_tier != " " else "No LULD tier given."
+        )
+        if etp == "Y":
+            factor = (
+                f"leverage factor {leverage}"
+                if leverage
+                else "no leverage factor given"
+            )
+            story.append(f"ETP, {factor}{', inverse' if inverse == 'Y' else ''}.")
+        return {
+            "symbol": symbol,
+            "market": market,
+            "status": status,
+            "round_lot": round_lot,
+            "round_lots_only": round_lots_only,
+            "class": issue_class,
+            "sub_type": sub_type,
+            "authenticity": authenticity,
+            "sho_threshold": threshold,
+            "ipo": ipo,
+            "luld_tier": luld_tier,
+            "etp": etp,
+            "leverage": leverage,
+            "inverse": inverse,
+            "story": " ".join(story),
+        }
 
 
 def read_frame(buf: memoryview, pos: int) -> tuple[int, str | None]:

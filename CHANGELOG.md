@@ -3,6 +3,16 @@
 This document is the one that would act as a marker for history of the changes that have been introduced to the project.
 The core goal is communication of this project as a lifetime.
 
+## 2026-12-04
+
+`scripts/itch_story/itch_story.py` now tells the Stock Directory (`R`) message, the second type of the day (#24). Each
+`R` gives a symbol its locate code for the day plus reference data: listing market, Nasdaq listing compliance, round lot,
+security type, test or production, Reg SHO threshold, IPO, LULD tier and ETP leverage. Every `R` in both captures
+(12,076 and 12,809) decodes and passes the checks. `scripts/itch_story/README.md` explains each field with what the
+captures show. Locate codes change between days (AAPL is 24, then 37). Test issues do trade (ZVZZT has 4,285 adds and
+156 executions). Market Category `M` appears even though the spec doesn't list it. A leverage factor of 0 means "not
+given", not "unleveraged". `R` messages interleave with Stock Trading Action (`H`), so the walk now stops at the first `H`.
+
 ## 2026-11-25
 
 Started learning ITCH by walking the captures instead of reading the spec cover to cover (#24).
