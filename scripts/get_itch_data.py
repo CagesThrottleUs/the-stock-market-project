@@ -8,8 +8,9 @@ Nasdaq's server throttles each connection (about 0.3-1 MB/s), so a capture is sp
 into byte ranges fetched over several connections at once (HTTP Range). Downloads go
 to a ``.part`` file; each finished range is recorded in a ``.part.done`` file, so an
 interrupted run resumes without fetching those ranges again. The finished file is
-checked against its known size before it replaces the target. Run
-``scripts/decompress.py`` afterwards to produce the ``.bin`` files.
+checked against its known size before it replaces the target, then decompressed to the
+sibling ``.bin`` file (``data/functional/functional.bin``) with ``scripts/decompress.py``
+unless ``--no-decompress`` is given. An existing ``.bin`` is kept unless ``--force``.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import argparse
 import http.client
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -36,6 +38,7 @@ EMI_HOST: Final = "emi.nasdaq.com"
 EMI_PATH: Final = "/ITCH/Nasdaq%20ITCH"
 REPO_ROOT: Final = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR: Final = REPO_ROOT / "data"
+DECOMPRESS_SCRIPT: Final = Path(__file__).resolve().with_name("decompress.py")
 # readinto() blocks until the buffer is full, so this bounds how often a connection
 # reports progress and how long a stop request waits.
 CHUNK_SIZE: Final = 256 * 1024
@@ -114,6 +117,7 @@ class Args(argparse.Namespace):
     roles: Sequence[str] = ()
     data_dir: Path = DEFAULT_DATA_DIR
     force: bool = False
+    no_decompress: bool = False
     connections: int = DEFAULT_CONNECTIONS
 
 
@@ -455,6 +459,25 @@ def download(
     log(f"  done: {target}")
 
 
+def extract(capture: Capture, data_dir: Path, *, force: bool) -> None:
+    """Decompress the downloaded ``capture`` into its sibling ``.bin`` file.
+
+    ``decompress.py`` skips an existing ``.bin`` unless ``--force`` and deletes its
+    partial output if it is interrupted.
+    """
+    command = [
+        sys.executable,
+        str(DECOMPRESS_SCRIPT),
+        str(capture.local_path(data_dir)),
+    ]
+    if force:
+        command.append("--force")
+    result = subprocess.run(command, check=False)
+    if result.returncode:
+        msg = f"{DECOMPRESS_SCRIPT.name} failed for {capture.role} (exit {result.returncode})"
+        raise DownloadError(msg)
+
+
 def is_complete(target: Path, capture: Capture, *, force: bool) -> bool:
     """Return True if ``target`` is already a complete download to keep."""
     if force or not target.exists():
@@ -506,6 +529,11 @@ def parse_args(argv: Sequence[str] | None = None) -> Args:
         action="store_true",
         help="discard existing and partial files and download again",
     )
+    _ = parser.add_argument(
+        "--no-decompress",
+        action="store_true",
+        help="keep only the .txt.gz; don't produce the .bin",
+    )
     return parser.parse_args(argv, namespace=Args())
 
 
@@ -518,6 +546,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             download(
                 capture, args.data_dir, force=args.force, connections=args.connections
             )
+            if not args.no_decompress:
+                extract(capture, args.data_dir, force=args.force)
     except DownloadError as exc:
         log(f"error: {exc}")
         return 1
