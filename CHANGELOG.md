@@ -3,6 +3,33 @@
 This document is the one that would act as a marker for history of the changes that have been introduced to the project.
 The core goal is communication of this project as a lifetime.
 
+## 2026-12-08
+
+`scripts/get_itch_data.py` downloads a capture over several connections at once. Nasdaq's server limits each connection
+to about 0.1–1 MB/s, while the same machine gets about 10 MB/s from other US servers. The script now splits the file
+into 8 MiB byte ranges and fetches them over 6 connections (`--connections` to change it). That took the functional
+capture from about 0.3 MB/s, or 4 hours, to about 5 MiB/s, or 15 minutes.
+
+- Each finished range is listed in a `.part.done` file next to the `.part`, so a rerun fetches only the missing ranges.
+  A `.part` from the old single-connection script is picked up as it is.
+- A failed request is retried from the byte it reached, up to 5 times in a row without progress.
+- Every response must say the server's copy has the size the script expects.
+- Ctrl-C (even twice) stops within 3 seconds without a traceback, keeping every finished range.
+- Progress is a tqdm-style bar, redrawn 5 times a second, with elapsed time, time left and the speed over the last 10
+  seconds. When stderr isn't a terminal, it prints a plain line every 30 seconds instead.
+- Each read is 256 KiB instead of 100 MiB. A read waits until its buffer is full, so before, at about 1 MB/s, the first
+  progress line took about 100 seconds.
+- After the download it runs `scripts/decompress.py`, so `data/functional/functional.bin` exists without a second step
+  (before, `itch_story.py` failed with `FileNotFoundError` until you remembered to decompress). An existing `.bin` is
+  kept unless `--force`; a complete `.txt.gz` with no `.bin` is just decompressed (about 20 s for functional).
+  `--no-decompress` keeps only the `.txt.gz`.
+
+`scripts/itch_story/README.md` now defines the LULD band and the auction collar before using them. The band is the
+range every trade must stay in during normal trading, set by the LULD Plan from the average price of the last 5
+minutes. The collar is a floor and a ceiling for the one price a reopening auction clears at, set by the listing
+exchange. If the auction's price is outside the collar, the auction waits 5 more minutes and the collar widens. A new
+table compares the two, and NXTT's pause shows how the collar is built from the band.
+
 ## 2026-12-07
 
 `scripts/itch_story/itch_story.py` now tells the Stock Trading Action (`H`) message (#24). Each `H` gives a symbol's
