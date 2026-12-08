@@ -173,7 +173,7 @@ Run `scripts/pre-push.sh --help` for all overrides (`CC`, `CXX`, `CLANG_FORMAT`,
 ├── CMakeUserPresets.json.example # Template for your git-ignored CMakeUserPresets.json
 ├── main.cpp                 # Entry point (placeholder)
 ├── scripts/pre-push.sh      # Local quality gates + git push
-├── scripts/get_itch_data.py # Download Nasdaq ITCH captures into data/
+├── scripts/get_itch_data.py # Download Nasdaq ITCH captures into data/ (+ .bin)
 ├── scripts/decompress.py    # data/**/*.gz -> sibling .bin (Nasdaq ITCH captures)
 ├── scripts/README.md        # Index of the scripts
 ├── scripts/itch_story/      # Walk a capture and log its story; README holds what we have learnt about ITCH

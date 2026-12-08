@@ -2,7 +2,7 @@
 
 | Script                                        | Purpose                                                            |
 | --------------------------------------------- | ------------------------------------------------------------------ |
-| `get_itch_data.py`                            | Download the Nasdaq ITCH captures into `data/`                     |
+| `get_itch_data.py`                            | Download the Nasdaq ITCH captures into `data/` and make the `.bin` |
 | `decompress.py`                               | `data/**/*.gz` → sibling `.bin` files                              |
 | [`itch_story/itch_story.py`](itch_story/)     | Walk a `.bin` capture and tell its story, one message per log line |
 | `pre-push.sh`                                 | Local quality gates, then `git push` (see the root README)         |
