@@ -189,17 +189,19 @@ class Progress:
         then, before = self.samples[0]
         return (received - before) / (now - then) if now > then else 0.0
 
+    def due(self, now: float, *, last: bool) -> bool:
+        """A terminal is redrawn every time; a log file only every so often."""
+        if self.tty or last:
+            return True
+        return now - self.last_plain >= PLAIN_REPORT_INTERVAL_SECONDS
+
     def report(self, *, last: bool = False) -> None:
         """Redraw the bar, tqdm style. Off a terminal, print a line now and then."""
         now = time.monotonic()
         with self.lock:
             received = self.received
         rate = self.rate(now, received)
-        if (
-            not self.tty
-            and not last
-            and now - self.last_plain < PLAIN_REPORT_INTERVAL_SECONDS
-        ):
+        if not self.due(now, last=last):
             return
         self.last_plain = now
         eta = clock((self.total - received) / rate) if rate else "?"
@@ -248,6 +250,15 @@ class DoneLog:
                 os.close(fd)
 
 
+@dataclass(frozen=True, slots=True)
+class Transfer:
+    """One capture's download: where it comes from and where it goes."""
+
+    capture: Capture
+    part_path: Path
+    done: DoneLog
+
+
 def http_error(capture: Capture, response: http.client.HTTPResponse) -> DownloadError:
     """Build the error for a response that carries no usable body."""
     if response.status == HTTPStatus.OK:
@@ -262,17 +273,12 @@ class Worker:
     """One connection that fetches segments from a shared queue."""
 
     def __init__(
-        self,
-        capture: Capture,
-        part_path: Path,
-        progress: Progress,
-        done: DoneLog,
-        stop: threading.Event,
+        self, transfer: Transfer, progress: Progress, stop: threading.Event
     ) -> None:
-        self.capture = capture
-        self.part_path = part_path
+        self.capture = transfer.capture
+        self.part_path = transfer.part_path
+        self.done = transfer.done
         self.progress = progress
-        self.done = done
         self.stop = stop
         self.conn: http.client.HTTPSConnection | None = None
         self.buf = bytearray(CHUNK_SIZE)
@@ -326,6 +332,21 @@ class Worker:
 
     def stream_range(self, end: int, out: BinaryIO) -> None:
         """Request ``[self.pos, end)`` and write what arrives, advancing ``self.pos``."""
+        response = self.open_range(end)
+        view = memoryview(self.buf)
+        while self.pos < end:
+            if self.stop.is_set():
+                raise StopRequestedError
+            n = response.readinto(view[: min(CHUNK_SIZE, end - self.pos)])
+            if not n:
+                raise http.client.IncompleteRead(b"", end - self.pos)
+            _ = out.seek(self.pos)
+            _ = out.write(view[:n])
+            self.pos += n
+            self.progress.add(n)
+
+    def open_range(self, end: int) -> http.client.HTTPResponse:
+        """Request ``[self.pos, end)`` and check the response is that range of this file."""
         if self.conn is None:
             self.conn = http.client.HTTPSConnection(EMI_HOST, timeout=TIMEOUT_SECONDS)
         headers = {"User-Agent": USER_AGENT, "Range": f"bytes={self.pos}-{end - 1}"}
@@ -342,23 +363,12 @@ class Worker:
                 f"expected size {self.capture.size}"
             )
             raise DownloadError(msg)
-        view = memoryview(self.buf)
-        while self.pos < end:
-            if self.stop.is_set():
-                raise StopRequestedError
-            n = response.readinto(view[: min(CHUNK_SIZE, end - self.pos)])
-            if not n:
-                raise http.client.IncompleteRead(b"", end - self.pos)
-            _ = out.seek(self.pos)
-            _ = out.write(view[:n])
-            self.pos += n
-            self.progress.add(n)
+        return response
 
 
-def prepare_part(
-    capture: Capture, part_path: Path, done: DoneLog, *, force: bool
-) -> set[int]:
-    """Make ``part_path`` full size and return the segments already finished."""
+def prepare_part(transfer: Transfer, *, force: bool) -> set[int]:
+    """Make the ``.part`` file full size and return the segments already finished."""
+    capture, part_path, done = transfer.capture, transfer.part_path, transfer.done
     if force:
         part_path.unlink(missing_ok=True)
         done.path.unlink(missing_ok=True)
@@ -379,30 +389,36 @@ def prepare_part(
     return finished
 
 
-def fetch(
-    capture: Capture,
-    part_path: Path,
-    done: DoneLog,
-    finished: set[int],
-    connections: int,
-) -> None:
-    """Fetch every segment not in ``finished`` into ``part_path``."""
+def fetch(transfer: Transfer, finished: set[int], connections: int) -> None:
+    """Fetch every segment not in ``finished`` into the ``.part`` file."""
+    capture = transfer.capture
     todo = [i for i in range(capture.segment_count) if i not in finished]
     if not todo:
         return
     remaining = sum(end - start for start, end in map(capture.segment, todo))
-    check_disk_space(part_path.parent, remaining)
+    check_disk_space(transfer.part_path.parent, remaining)
     if finished:
         log(f"  resuming: {human(capture.size - remaining)} already downloaded")
-    queue: SimpleQueue[int] = SimpleQueue()
-    for index in todo:
-        queue.put(index)
     progress = Progress(capture.role, capture.size, capture.size - remaining)
     stop = threading.Event()
     workers = [
-        Worker(capture, part_path, progress, done, stop)
-        for _ in range(min(connections, len(todo)))
+        Worker(transfer, progress, stop) for _ in range(min(connections, len(todo)))
     ]
+    run_workers(workers, todo, progress, stop)
+    raise_first_error(workers)
+    progress.report(last=True)
+
+
+def run_workers(
+    workers: list[Worker],
+    todo: list[int],
+    progress: Progress,
+    stop: threading.Event,
+) -> None:
+    """Run ``workers`` over the ``todo`` segments, drawing ``progress`` until they finish."""
+    queue: SimpleQueue[int] = SimpleQueue()
+    for index in todo:
+        queue.put(index)
     # Daemon threads, so a second Ctrl-C or a stuck socket can't hold up the exit.
     threads = [
         threading.Thread(target=w.run, args=(queue,), daemon=True) for w in workers
@@ -416,18 +432,26 @@ def fetch(
     except KeyboardInterrupt:
         stop.set()
         log("")
-        deadline = time.monotonic() + STOP_GRACE_SECONDS
-        try:
-            for thread in threads:
-                thread.join(max(deadline - time.monotonic(), 0))
-        except KeyboardInterrupt:
-            pass
+        join_briefly(threads)
         raise
+
+
+def raise_first_error(workers: list[Worker]) -> None:
+    """Re-raise, in the main thread, the first error a worker stopped on."""
     errors = [w.error for w in workers if w.error is not None]
     if errors:
         log("")
         raise errors[0]
-    progress.report(last=True)
+
+
+def join_briefly(threads: list[threading.Thread]) -> None:
+    """Give ``threads`` ``STOP_GRACE_SECONDS`` in total to finish their current read."""
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    try:
+        for thread in threads:
+            thread.join(max(deadline - time.monotonic(), 0))
+    except KeyboardInterrupt:
+        pass
 
 
 def download(
@@ -437,6 +461,7 @@ def download(
     target = capture.local_path(data_dir)
     part_path = target.with_name(target.name + ".part")
     done = DoneLog(part_path.with_name(part_path.name + ".done"))
+    transfer = Transfer(capture, part_path, done)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     if is_complete(target, capture, force=force):
@@ -446,8 +471,8 @@ def download(
     log(
         f"{capture.role}: {capture.url} -> {target} ({human(capture.size)}, {connections} connections)"
     )
-    finished = prepare_part(capture, part_path, done, force=force)
-    fetch(capture, part_path, done, finished, connections)
+    finished = prepare_part(transfer, force=force)
+    fetch(transfer, finished, connections)
 
     missing = capture.segment_count - len(done.load())
     actual = part_path.stat().st_size
