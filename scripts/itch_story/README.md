@@ -20,8 +20,9 @@ Each run writes `logs/<capture>.story.log` (git-ignored), including runs that st
 record=start capture=…/functional.bin bytes=11269366583 host_byte_order=little itch_byte_order=big
 record=message offset=0 time=03:01:29.349046735 type=S locate=0 tracking=0 event=O story="Start of Messages. …"
 record=message offset=14 time=03:05:04.453632235 type=R locate=1 tracking=0 symbol=A market=N … story="A is locate 1 today, …"
-record=error offset=2966 time=03:05:04.454973385 type=H locate=1 tracking=0 length=25 hex="48 00 01 …" error="…"
-record=summary messages=73 by_type=R:72,S:1 stopped=error
+record=message offset=2966 time=03:05:04.454973385 type=H locate=1 tracking=0 symbol=A state=T was=none … story="A can trade …"
+record=error offset=2993 time=03:05:04.455016880 type=Y locate=1 tracking=0 length=20 hex="59 00 01 …" error="…"
+record=summary messages=74 by_type=H:1,R:72,S:1 stopped=error
 ```
 
 The capture is opened with `mmap`, so the OS pages it in as the walk reaches it instead of reading 10–40 GB into
@@ -98,7 +99,7 @@ depend on (round lot, LULD tier, ETP leverage). It does **not** say whether the 
 job of Stock Trading Action (`H`) messages.
 
 The `R` messages are not one block. After the first 72 in functional (63 in stress), `H` and `Y` messages for symbols
-already announced start to arrive in between, so the walk stops at the first `H` (offset 2966 in functional) until `H`
+already announced start to arrive in between, so the walk stops at the first `Y` (offset 2993 in functional) until `Y`
 is learnt.
 
 **Stock locate.** Each `R` gives its symbol a locate code for today. In both captures the codes run 1, 2, 3, … in the
@@ -174,13 +175,15 @@ that we haven't learnt yet.
 spec, so check the numbers there before relying on them:
 
 - Reference price: the average trade price over the last 5 minutes.
-- Bands for prices above $3: Tier 1 is ±5% and Tier 2 is ±10%. Cheaper stocks get wider bands (±20% from $0.75 to $3),
-  and bands are wider near the open and the close.
+- Bands are recalculated when the reference price moves 1% or more, and only during regular market hours (09:30–16:00).
+- Bands for prices above $3: Tier 1 is ±5% and Tier 2 is ±10%. Cheaper stocks get wider bands (±20% from $0.75 to $3).
+  From 15:35 to 16:00 the bands double for Tier 1, and for Tier 2 at $3 or less.
 - Tier 1 is roughly the S&P 500 and Russell 1000, plus some ETPs. Everything else is Tier 2.
 - Trades can't execute outside the band.
-- When the best offer sits on the lower band, or the best bid on the upper band, the stock is in a Limit State. If that
-  lasts 15 seconds, trading pauses for 5 minutes and reopens with an auction. The reopening price becomes the new
-  reference price.
+- When the national best offer (the lowest ask on any US exchange) sits on the lower band, or the national best bid on
+  the upper band, the stock is in a Limit State. Bands are frozen while it lasts. If it lasts 15 seconds, trading
+  pauses for at least 5 minutes and reopens with an auction. The reopening price becomes the new reference price. How
+  this shows up in ITCH is under `H` below.
 
 In functional, 2,421 symbols are Tier 1, 9,148 Tier 2 and 507 have no tier. Leveraged ETPs such as TQQQ and SQQQ are Tier
 2 in both captures.
@@ -200,6 +203,147 @@ Read the leverage factor only together with the ETP Flag:
 
 The script checks every 1-byte code against the spec tables, plus that the locate is non-zero and unused today, the
 symbol isn't empty and the round lot isn't 0. It also keeps today's locate → symbol directory for the messages that come
+next.
+
+### `H`: Stock Trading Action (spec 1.2.2, 25 bytes)
+
+`R` says what a symbol is. `H` says whether it can trade right now. Nasdaq sends one for every symbol before System hours
+start (the spin), and after that only when a symbol's state changes.
+
+| Field         | Offset | Length | Type  | Notes                                                          |
+| ------------- | -----: | -----: | ----- | -------------------------------------------------------------- |
+| Header        |      0 |     11 |       | Stock Locate is a code a Stock Directory gave out today        |
+| Stock         |     11 |      8 | Alpha | The same symbol as that locate's `R`                           |
+| Trading State |     19 |      1 | Alpha | One of the states below                                        |
+| Reserved      |     20 |      1 | Alpha | A space in all 25,144 `H` messages of both captures            |
+| Reason        |     21 |      4 | Alpha | Appendix C code, left-justified: `T1␠␠`, `LUDP`, or 4 spaces   |
+
+| State | Name           | What it means                                                                                  |
+| ----- | -------------- | ---------------------------------------------------------------------------------------------- |
+| `H`   | Halted         | Halted on every US market. Nothing executes.                                                   |
+| `P`   | Paused         | LULD (Limit Up-Limit Down) pause on every US market. Sent only for Nasdaq-listed symbols.      |
+| `Q`   | Quotation only | Orders can be entered and are displayed, but nothing executes until an auction opens it.       |
+| `T`   | Trading        | Trading on Nasdaq.                                                                             |
+
+**The spin.** Between `O` and `S` Nasdaq sends a `T` for every symbol that can trade from 04:00, and an `H` for symbols
+that start the day halted. The spec says a symbol missing from the spin starts halted, so the script marks those halted
+when `S` arrives.
+
+| Capture    | `R`    | Spin `T` | Spin `H` | Not in the spin                                                       |
+| ---------- | -----: | -------: | -------: | --------------------------------------------------------------------- |
+| functional | 12,076 |   12,041 |       26 | 9 test issues (`CTEST.*`, `NTEST.*`)                                  |
+| stress     | 12,809 |   12,760 |       39 | The same 9, four FITB preferreds (`FITB-A` …) and the IPO `SPCX`      |
+
+No symbol appears twice in the spin. A `T` means "can trade from the start of System hours", which is pre-market, not
+"trading now". No Add Order arrives before `S`. The first arrives 1.03 ms after it in functional and 0.32 ms in stress.
+
+**How states change after `S`.** Each pair is (old state → new state), counted per symbol:
+
+| Capture    | `T→P` | `P→T` | `T→H` | `H→T` | `H→Q` | `Q→T` | `H→H` |
+| ---------- | ----: | ----: | ----: | ----: | ----: | ----: | ----: |
+| functional |    35 |    35 |    18 |     4 |     3 |     3 |     0 |
+| stress     |    70 |    70 |    17 |    10 |     6 |     6 |     1 |
+
+So a message usually means a change, but not always: the stress IPO SPCX got `H` twice. The script doesn't require a
+change.
+
+**Why trading stops.** The reason code tells you which kind of stop it is:
+
+| Purpose                                     | State | Reason codes                                       | Decided by                 |
+| ------------------------------------------- | ----- | -------------------------------------------------- | -------------------------- |
+| Everyone sees material news at the same time | `H`  | `T1` news pending, `T2` news out, `T3` resume times | Listing exchange           |
+| Stop manipulation or fraud                   | `H`  | `H10` SEC suspension, `H11`, `H4`, `H9`, `T12`     | SEC or listing exchange    |
+| Price moving too fast in one stock          | `P`   | `LUDP`, `LUDS`                                     | Automatic (LULD)           |
+| Market-wide fall                            | `H`   | `MWC1`–`MWC3`, `MWC0`, resumed with `MWCQ`         | Automatic, all US markets  |
+| Technical or operational problem            | `H`   | `O1`, `T6`                                         | Exchange operations        |
+| Not trading yet                             | `H`   | `IPO1`, released with `IPOQ`                       | Listing process            |
+
+**Halt vs. pause.** A halt has no fixed length (market-wide circuit breaker levels 1 and 2 are 15 minutes). A pause is
+the automatic LULD stop: at least 5 minutes, and longer if the auction can't find a price (NXTT's lasted 25). Pauses
+happen only during regular market hours. All 105 `P` messages arrived after 09:30, while halts arrive any time: LIXTW
+was halted with `T12` at 09:20. Nasdaq sends `P` only for Nasdaq-listed symbols (true for every `P` in both captures). A
+pause on another exchange's listing arrives as `H` with no reason: LRGC and BDCX (NYSE Arca) got `H` at 09:32 and `T`
+exactly 5 minutes later.
+
+**Reopening.** Nasdaq opens IPOs and reopens halted or paused symbols with an auction called the halt cross:
+
+- The symbol sits in a display-only window. Orders are accepted and shown, but nothing matches.
+- Net Order Imbalance Indicator (`I`) messages publish the price the auction would clear at.
+- LULD Auction Collar (`J`) messages give the price range the auction may clear in.
+- At the end, one Cross Trade (`Q`, cross type `H`) message gives the price and shares, after the `C` fills of each
+  order. The `T` carries the same nanosecond timestamp as the cross (all 99 crosses in both captures).
+
+For a halt, the window is the `Q` state: `H → Q → T`. For a Nasdaq-listed LULD pause, the `P` state is the window: `P →
+T` with no `Q`. An `H → T` with no `Q` is usually another exchange's listing, which that exchange reopens.
+
+Examples from the captures:
+
+```text
+PMN   (functional, news halt)  spin H → 08:55 Q (T3), J collar 6.24–8.24 → 09:00:00.001 cross 8 sh @ 6.71 → T
+PLRZ  (functional, news halt)  spin H → 08:55 Q (T3) → 09:00:00.001 T, no cross: nothing matched
+SPCX  (stress, IPO)            no spin entry → H at 04:00 and 07:00 → 09:50 Q (IPOQ) → 11:46:45 T
+NXTT  (functional, LULD)       09:42:13 P (LUDP) → 5 extensions → 10:07:39 cross 15,082 sh @ 11.80 → T
+```
+
+**Collars and extensions.** These come from Nasdaq's rules (Rule 4120, Rule 4753 and an SEC approval order of February
+2025), not the ITCH spec. Our captures agree with every number:
+
+- LULD pause: the reference price is the band that was hit. The collar on that side is the reference ± 5% ($0.15 if the
+  reference is $3 or less), and the other side is the opposite band. If the auction can't clear inside the collar, the
+  pause is extended by 5 minutes and that side widens by another 5% of the first reference price. There's no limit on
+  extensions, and from the second one the symbol is released as soon as there is no imbalance.
+- Halt: the reference price is Nasdaq's last trade (or the previous close). The collar is ± the greater of $1 or 10%
+  ($0.50 at $1 or less), so PMN at 7.24 got ±$1.00. The window is 5 minutes for news and regulatory halts, 15 for
+  market-wide circuit breakers and 10 for IPOs, and it can be extended too. None of our halts needed it.
+- The auction price: maximise the shares executed; then minimise the imbalance; then the price at which shares remain
+  unexecuted; then the price closest to Nasdaq's last trade before the halt (or the previous close).
+
+NXTT's collar, with the reference fixed at its upper band, 9.14:
+
+| Time     | Extension | Lower | Upper |
+| -------- | --------: | ----: | ----: |
+| 09:42:13 |         0 |  7.48 |  9.60 |
+| 09:47:13 |         1 |  7.48 | 10.06 |
+| 09:52:13 |         2 |  7.48 | 10.52 |
+| 09:57:13 |         3 |  7.48 | 10.98 |
+| 10:02:13 |         4 |  7.48 | 11.44 |
+| 10:07:13 |         5 |  7.48 | 11.90 |
+
+The auction can clear outside the LULD band: NXTT reopened at 11.80 with an upper band of 9.14. During the pause its book
+was crossed (bids up to $15, asks from $9), because nothing matches until the cross.
+
+**What led to NXTT's pause.** Rebuilt from Nasdaq's own book. The limit state itself is decided on the national best bid,
+which ITCH doesn't carry, so ITCH alone can't tell you when a symbol enters one:
+
+```text
+09:41:46.363  best bid 9.14 (the upper band)
+09:41:50.715  sellers fill every bid at 9.14, best bid drops to 8.78   → limit state over
+09:41:56.215  a bid at 9.14 is filled at once, twice                    → in and out again
+09:41:57.897  best bid 9.14, nobody sells to it; asks stay at 9.17
+09:42:13.814  P (LUDP), about 15.9 s later
+```
+
+**What it means for the order book.** A halt or pause doesn't clear the book. In functional, symbols in `H` received
+5,023 adds and 5,400 deletes, and symbols in `P` 96,801 adds. No `E` execution arrived for a symbol in `H`, `P` or `Q`.
+The only executions were the auctions' `C` fills (166 in `P`, 1 in `Q`), just before the `T`.
+
+**Reasons.** The spec says Nasdaq only "attempts" to give one, so the state is what counts and the reason is
+information. Every `T` in both captures had no reason. Appendix C has two lists:
+
+- Stopping: `T1` `T2` `T5` `T6` `T8` `T12` `H4` `H9` `H10` `H11` `O1` `LUDP` `LUDS` `MWC0`–`MWC3` `IPO1` `M1` `M2`.
+- Releasing: `T3` `T7` `R1` `R2` `R4` `R9` `C3` `C4` `C9` `C11` `MWCQ` `IPOQ` `IPOE`.
+
+| Reason          | functional          | stress              |
+| --------------- | ------------------- | ------------------- |
+| none (4 spaces) | 12,083 `T`, 35 `H`  | 12,846 `T`, 53 `H`  |
+| `LUDP`          | 35 `P`              | 70 `P`              |
+| `T1`            | 8 `H`               | 4 `H`               |
+| `T3`            | 3 `Q`               | 5 `Q`               |
+| `T12`           | 1 `H`               | 0                   |
+| `IPOQ`          | 0                   | 1 `Q`               |
+
+The script checks that the locate was given out today and has the same symbol, that the state, Reserved and reason are
+known codes, and that `P` is only sent for Nasdaq-listed symbols. It keeps each symbol's state for the messages that come
 next.
 
 [logfmt]: https://brandur.org/logfmt
