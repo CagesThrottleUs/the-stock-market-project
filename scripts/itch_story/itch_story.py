@@ -197,6 +197,68 @@ ISSUE_SUB_TYPES = {
 YES_NO_NA = {"Y", "N", " "}
 LULD_TIERS = {"1", "2", " "}
 
+# Stock Trading Action states (spec 1.2.2): (name, story).
+TRADING_STATES = {
+    "H": (
+        "Halted",
+        "halted across all U.S. equity markets: nothing executes until it is released",
+    ),
+    "P": (
+        "Paused",
+        (
+            "paused for at least 5 minutes across all U.S. equity markets by LULD (Limit Up-Limit Down). "
+            "Orders can still be entered, but nothing executes until the reopening auction"
+        ),
+    ),
+    "Q": (
+        "Quotation only",
+        (
+            "released for quotation: orders can be entered and are displayed, but nothing executes until "
+            "Nasdaq's halt cross, the auction that opens IPOs and reopens halted symbols"
+        ),
+    ),
+    "T": ("Trading", "trading on Nasdaq"),
+}
+# Trading Action reason codes (spec Appendix C), stripped of their padding. "" is four spaces: "not available".
+HALT_REASONS = {
+    "T1": "Halt News Pending",
+    "T2": "Halt News Disseminated",
+    "T5": "Single Security Trading Pause In Effect",
+    "T6": "Regulatory Halt - Extraordinary Market Activity",
+    "T8": "Halt ETF",
+    "T12": "Trading Halted; For Information Requested by Listing Market",
+    "H4": "Halt Non-Compliance",
+    "H9": "Halt Filings Not Current",
+    "H10": "Halt SEC Trading Suspension",
+    "H11": "Halt Regulatory Concern",
+    "O1": "Operations Halt; Contact Market Operations",
+    "LUDP": "Volatility Trading Pause",
+    "LUDS": "Volatility Trading Pause - Straddle Condition",
+    "MWC1": "Market Wide Circuit Breaker Halt - Level 1",
+    "MWC2": "Market Wide Circuit Breaker Halt - Level 2",
+    "MWC3": "Market Wide Circuit Breaker Halt - Level 3",
+    "MWC0": "Market Wide Circuit Breaker Halt - Carry over from previous day",
+    "IPO1": "IPO Issue Not Yet Trading",
+    "M1": "Corporate Action",
+    "M2": "Quotation Not Available",
+}
+RELEASE_REASONS = {
+    "T3": "News and Resumption Times",
+    "T7": "Single Security Trading Pause / Quotation Only Period",
+    "R4": "Qualifications Issues Reviewed/Resolved; Quotations/Trading to Resume",
+    "R9": "Filing Requirements Satisfied/Resolved; Quotations/Trading To Resume",
+    "C3": "Issuer News Not Forthcoming; Quotations/Trading To Resume",
+    "C4": "Qualifications Halt ended; Maintenance Requirements Met; Resume",
+    "C9": "Qualifications Halt Concluded; Filings Met; Quotes/Trades To Resume",
+    "C11": "Trade Halt Concluded By Other Regulatory Auth.; Quotes/Trades Resume",
+    "MWCQ": "Market Wide Circuit Breaker Resumption",
+    "R1": "New Issue Available",
+    "R2": "Issue Available",
+    "IPOQ": "IPO Security Released for Quotation (Nasdaq Securities Only)",
+    "IPOE": "IPO Security - Positioning Window Extension (Nasdaq Securities Only)",
+}
+TRADING_ACTION_REASONS = {**HALT_REASONS, **RELEASE_REASONS, "": "Reason Not Available"}
+
 
 class StoryError(Exception):
     """The capture contradicts what we have written down, or reaches something we haven't learnt yet."""
@@ -222,10 +284,12 @@ def read_code(buf: memoryview, offset: int) -> str:
     return chr(buf[offset])
 
 
-def check_code(field: str, code: str, allowed: Collection[str]) -> str:
+def check_code(
+    field: str, code: str, allowed: Collection[str], section: str = "1.2.1"
+) -> str:
     if code not in allowed:
         raise StoryError(
-            f"{field} code {code!r} isn't in the spec. Read {SPEC} section 1.2.1."
+            f"{field} code {code!r} isn't in the spec. Read {SPEC} section {section}."
         )
     return code
 
@@ -392,18 +456,95 @@ class StockDirectory:
         return f"ETP, {factor}{', inverse' if self.inverse == 'Y' else ''}."
 
 
+@dataclass(frozen=True, slots=True)
+class StockTradingAction:
+    """A Stock Trading Action (H) message: the trading state of one symbol from now on."""
+
+    locate: int  # offset 1, 2 bytes: from the header
+    symbol: str  # offset 11, 8 bytes
+    state: str  # offset 19: Trading State
+    reserved: str  # offset 20: always a space in our captures
+    reason: str  # offset 21, 4 bytes: Appendix C code, "" when not available
+
+    @classmethod
+    def decode(cls, locate: int, msg: memoryview) -> StockTradingAction:
+        return cls(
+            locate=locate,
+            symbol=read_alpha(msg, 11, 8),
+            state=check_code(
+                "Trading State", read_code(msg, 19), TRADING_STATES, "1.2.2"
+            ),
+            reserved=check_code("Reserved", read_code(msg, 20), {" "}, "1.2.2"),
+            reason=check_code(
+                "Trading Action Reason",
+                read_alpha(msg, 21, 4),
+                TRADING_ACTION_REASONS,
+                "Appendix C",
+            ),
+        )
+
+    def fields(self, was: str | None) -> dict[str, object]:
+        return {
+            "symbol": self.symbol,
+            "state": self.state,
+            "was": was or "none",
+            "reason": self.reason or "none",
+        }
+
+    def story(self, entry: StockDirectory, was: str | None, in_spin: bool) -> str:
+        listed = MARKET_CATEGORIES[entry.market]
+        story: list[str] = []
+        if in_spin:
+            story.append(
+                f"{self.symbol} can trade from the start of System hours."
+                if self.state == "T"
+                else f"{self.symbol} starts the day {TRADING_STATES[self.state][1]}."
+            )
+        elif self.state == "T":
+            story.append(f"{self.symbol} {self.resumes(was)}")
+        else:
+            story.append(f"{self.symbol} is {TRADING_STATES[self.state][1]}.")
+        if self.reason:
+            story.append(
+                f"Reason {self.reason}: {TRADING_ACTION_REASONS[self.reason]}."
+            )
+        if (
+            self.state == "H"
+            and not self.reason
+            and entry.market not in NASDAQ_LISTED
+            and not in_spin
+        ):
+            story.append(
+                f"Listed on {listed}: Nasdaq sends that market's LULD pauses as halts, so this may be one."
+            )
+        return " ".join(story)
+
+    @staticmethod
+    def resumes(was: str | None) -> str:
+        if was == "P":
+            return "reopens after its LULD pause and trades on Nasdaq again."
+        if was == "Q":
+            return "leaves its quotation-only period and trades on Nasdaq again."
+        if was == "H":
+            return "is released from its halt and trades on Nasdaq again."
+        return "is trading on Nasdaq."
+
+
 class Story:
     """Decodes the message types we know and remembers what the day has shown so far."""
 
     def __init__(self) -> None:
         self.last_system_event: str | None = None
-        # Today's locate -> symbol, filled by Stock Directory messages. Later messages only carry the locate.
-        self.directory: dict[int, str] = {}
+        # Today's locate -> Stock Directory entry. Later messages only carry the locate.
+        self.directory: dict[int, StockDirectory] = {}
+        # Today's locate -> Trading State, from Stock Trading Action messages.
+        self.trading_state: dict[int, str] = {}
         self.tellers: dict[
             str, tuple[int, Callable[[Header, memoryview], dict[str, object]]]
         ] = {
             "S": (12, self.system_event),
             "R": (39, self.stock_directory),
+            "H": (25, self.stock_trading_action),
         }
 
     def tell(self, header: Header, msg: memoryview) -> dict[str, object]:
@@ -439,13 +580,49 @@ class Story:
             )
         self.last_system_event = code
         name, story = SYSTEM_EVENTS[code]
+        if code == "S":
+            story += self.end_of_spin()
         return {"event": code, "story": f"{name}. {story}"}
+
+    def end_of_spin(self) -> str:
+        """The spec says a symbol missing from the pre-opening Trading Action spin starts System hours halted."""
+        missing = [
+            locate for locate in self.directory if locate not in self.trading_state
+        ]
+        for locate in missing:
+            self.trading_state[locate] = "H"
+        if not missing:
+            return ""
+        return f" {len(missing)} symbols got no Trading Action in the spin, so they start halted."
 
     def stock_directory(self, header: Header, msg: memoryview) -> dict[str, object]:
         self.check_new_locate(header.stock_locate)
         entry = StockDirectory.decode(header.stock_locate, msg)
-        self.directory[entry.locate] = entry.symbol
+        self.directory[entry.locate] = entry
         return {**entry.fields(), "story": entry.story()}
+
+    def stock_trading_action(
+        self, header: Header, msg: memoryview
+    ) -> dict[str, object]:
+        entry = self.directory.get(header.stock_locate)
+        if entry is None:
+            raise StoryError(
+                f"a Stock Trading Action for locate {header.stock_locate}, which no Stock Directory gave out today"
+            )
+        action = StockTradingAction.decode(header.stock_locate, msg)
+        if action.symbol != entry.symbol:
+            raise StoryError(
+                f"locate {entry.locate} is {entry.symbol!r} today, but this Stock Trading Action says {action.symbol!r}"
+            )
+        if action.state == "P" and entry.market not in NASDAQ_LISTED:
+            raise StoryError(
+                f"{entry.symbol} is paused, but the spec sends P only for Nasdaq-listed symbols "
+                + f"and it is listed on {MARKET_CATEGORIES[entry.market]}"
+            )
+        was = self.trading_state.get(entry.locate)
+        self.trading_state[entry.locate] = action.state
+        in_spin = self.last_system_event == "O"
+        return {**action.fields(was), "story": action.story(entry, was, in_spin)}
 
     def check_new_locate(self, locate: int) -> None:
         """A Stock Directory hands out each locate once a day, starting at 1."""
@@ -455,7 +632,7 @@ class Story:
             )
         if locate in self.directory:
             raise StoryError(
-                f"locate {locate} was already given to {self.directory[locate]!r} today"
+                f"locate {locate} was already given to {self.directory[locate].symbol!r} today"
             )
 
 
