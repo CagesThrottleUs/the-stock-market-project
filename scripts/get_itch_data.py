@@ -4,34 +4,57 @@
     S112825-v50.txt.gz -> data/functional/functional.txt.gz
     S061226-v50.txt.gz -> data/stress/stress.txt.gz
 
-Downloads go to a ``.part`` file and resume after interruption (HTTP Range). The
-finished file is checked against its known size before it replaces the target.
-Run ``scripts/decompress.py`` afterwards to produce the ``.bin`` files.
+Nasdaq's server throttles each connection (about 0.3-1 MB/s), so a capture is split
+into byte ranges fetched over several connections at once (HTTP Range). Downloads go
+to a ``.part`` file; each finished range is recorded in a ``.part.done`` file, so an
+interrupted run resumes without fetching those ranges again. The finished file is
+checked against its known size before it replaces the target. Run
+``scripts/decompress.py`` afterwards to produce the ``.bin`` files.
 """
 
 from __future__ import annotations
 
 import argparse
 import http.client
+import os
 import shutil
 import sys
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Final, final
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from typing import BinaryIO
 
 EMI_HOST: Final = "emi.nasdaq.com"
 EMI_PATH: Final = "/ITCH/Nasdaq%20ITCH"
 REPO_ROOT: Final = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR: Final = REPO_ROOT / "data"
-CHUNK_SIZE: Final = 4 * 1024 * 1024
+# readinto() blocks until the buffer is full, so this bounds how often a connection
+# reports progress and how long a stop request waits.
+CHUNK_SIZE: Final = 256 * 1024
+# A range unfinished when the run stops is fetched again from its start next time.
+SEGMENT_SIZE: Final = 8 * 1024 * 1024
+DEFAULT_CONNECTIONS: Final = 6
+MAX_ATTEMPTS: Final = 5
+RETRY_DELAY_SECONDS: Final = 5.0
+# After Ctrl-C, how long the workers get to finish the read they are in.
+STOP_GRACE_SECONDS: Final = 3.0
 KIB: Final = 1024
 TIMEOUT_SECONDS: Final = 60
-REPORT_INTERVAL_SECONDS: Final = 1.0
+REPORT_INTERVAL_SECONDS: Final = 0.2
+PLAIN_REPORT_INTERVAL_SECONDS: Final = 30.0  # when stderr isn't a terminal
+RATE_WINDOW_SECONDS: Final = 10.0
+BAR_EIGHTHS: Final = " ▏▎▍▌▋▊▉"
+MIN_BAR_WIDTH: Final = 10
+SECONDS_PER_MINUTE: Final = 60
+SECONDS_PER_HOUR: Final = 3600
 USER_AGENT: Final = "the-stock-market-project/get_itch_data"
 
 
@@ -53,6 +76,16 @@ class Capture:
         """Absolute download URL, for display."""
         return f"https://{EMI_HOST}{self.path}"
 
+    @property
+    def segment_count(self) -> int:
+        """Number of byte ranges the capture is fetched in."""
+        return -(-self.size // SEGMENT_SIZE)
+
+    def segment(self, index: int) -> tuple[int, int]:
+        """Return the ``[start, end)`` byte range of segment ``index``."""
+        start = index * SEGMENT_SIZE
+        return start, min(start + SEGMENT_SIZE, self.size)
+
     def local_path(self, data_dir: Path) -> Path:
         """Return where this capture lives under ``data_dir``."""
         return data_dir / self.role / f"{self.role}.txt.gz"
@@ -69,6 +102,10 @@ class DownloadError(Exception):
     """Raised when a capture cannot be downloaded or verified."""
 
 
+class StopRequestedError(Exception):
+    """Raised inside a worker when the download is being stopped."""
+
+
 @final
 class Args(argparse.Namespace):
     """Typed view of the parsed command line."""
@@ -77,6 +114,7 @@ class Args(argparse.Namespace):
     roles: Sequence[str] = ()
     data_dir: Path = DEFAULT_DATA_DIR
     force: bool = False
+    connections: int = DEFAULT_CONNECTIONS
 
 
 def log(message: str, end: str = "\n") -> None:
@@ -102,78 +140,319 @@ def check_disk_space(target_dir: Path, needed: int) -> None:
         raise DownloadError(msg)
 
 
-def send_request(
-    conn: http.client.HTTPSConnection,
-    capture: Capture,
-    offset: int,
-) -> http.client.HTTPResponse:
-    """Send a GET for ``capture``, asking for a byte range when ``offset`` > 0."""
-    headers = {"User-Agent": USER_AGENT}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    try:
-        conn.request("GET", capture.path, headers=headers)
-        return conn.getresponse()
-    except (OSError, http.client.HTTPException) as exc:
-        msg = f"{capture.remote_name}: {exc}"
-        raise DownloadError(msg) from exc
+def clock(seconds: float) -> str:
+    """Format a duration as ``mm:ss`` or ``h:mm:ss``."""
+    whole = int(seconds)
+    hours, rest = divmod(whole, SECONDS_PER_HOUR)
+    minutes, secs = divmod(rest, SECONDS_PER_MINUTE)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def bar(fraction: float, width: int) -> str:
+    """Draw a bar ``width`` cells wide, filled to ``fraction`` in eighths of a cell."""
+    eighths = int(fraction * width * 8)
+    full, part = divmod(eighths, 8)
+    if full >= width:
+        return "█" * width
+    return ("█" * full + BAR_EIGHTHS[part]).ljust(width)
+
+
+@final
+class Progress:
+    """Byte counter shared by the workers; the main thread draws it as a bar."""
+
+    def __init__(self, label: str, total: int, received: int) -> None:
+        self.label = label
+        self.total = total
+        self.received = received
+        self.first = received
+        self.start = time.monotonic()
+        self.samples: deque[tuple[float, int]] = deque([(self.start, received)])
+        self.tty = sys.stderr.isatty()
+        self.last_plain = self.start
+        self.lock = threading.Lock()
+
+    def add(self, n: int) -> None:
+        """Count ``n`` more bytes written."""
+        with self.lock:
+            self.received += n
+
+    def rate(self, now: float, received: int) -> float:
+        """Bytes per second over the last ``RATE_WINDOW_SECONDS``."""
+        self.samples.append((now, received))
+        while len(self.samples) > 2 and now - self.samples[1][0] >= RATE_WINDOW_SECONDS:
+            _ = self.samples.popleft()
+        then, before = self.samples[0]
+        return (received - before) / (now - then) if now > then else 0.0
+
+    def report(self, *, last: bool = False) -> None:
+        """Redraw the bar, tqdm style. Off a terminal, print a line now and then."""
+        now = time.monotonic()
+        with self.lock:
+            received = self.received
+        rate = self.rate(now, received)
+        if (
+            not self.tty
+            and not last
+            and now - self.last_plain < PLAIN_REPORT_INTERVAL_SECONDS
+        ):
+            return
+        self.last_plain = now
+        eta = clock((self.total - received) / rate) if rate else "?"
+        fraction = received / self.total
+        left = f"{self.label} {100 * fraction:5.1f}%|"
+        right = (
+            f"| {human(received)}/{human(self.total)} "
+            f"[{clock(now - self.start)}<{eta}, {human(rate)}/s]"
+        )
+        if not self.tty:
+            log(f"{left.rstrip('|')} {right.lstrip('| ')}")
+            return
+        width = max(
+            shutil.get_terminal_size().columns - len(left) - len(right) - 1,
+            MIN_BAR_WIDTH,
+        )
+        log(f"\r{left}{bar(fraction, width)}{right}", end="\n" if last else "")
+
+
+@final
+class DoneLog:
+    """The ``.part.done`` file: one finished segment index per line."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+
+    def load(self) -> set[int]:
+        """Return the segment indexes recorded as finished."""
+        if not self.path.exists():
+            return set()
+        # A line without its newline was cut short when the process died; skip it.
+        lines = self.path.read_text().split("\n")[:-1]
+        return {int(line) for line in lines if line}
+
+    def record(self, indexes: set[int] | list[int]) -> None:
+        """Append ``indexes`` as finished. Call only after their bytes are flushed."""
+        data = "".join(f"{i}\n" for i in sorted(indexes)).encode()
+        with self.lock:
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                _ = os.write(
+                    fd, data
+                )  # one write, so a killed thread can't split a line
+            finally:
+                os.close(fd)
 
 
 def http_error(capture: Capture, response: http.client.HTTPResponse) -> DownloadError:
     """Build the error for a response that carries no usable body."""
-    if response.status == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE:
-        reason = "partial file exceeds server copy; use --force"
+    if response.status == HTTPStatus.OK:
+        reason = "the server ignored the Range request"
     else:
         reason = f"HTTP {response.status} {response.reason}"
     return DownloadError(f"{capture.remote_name}: {reason}")
 
 
-def open_stream(
-    conn: http.client.HTTPSConnection,
+@final
+class Worker:
+    """One connection that fetches segments from a shared queue."""
+
+    def __init__(
+        self,
+        capture: Capture,
+        part_path: Path,
+        progress: Progress,
+        done: DoneLog,
+        stop: threading.Event,
+    ) -> None:
+        self.capture = capture
+        self.part_path = part_path
+        self.progress = progress
+        self.done = done
+        self.stop = stop
+        self.conn: http.client.HTTPSConnection | None = None
+        self.buf = bytearray(CHUNK_SIZE)
+        self.pos = 0
+        self.error: Exception | None = None
+
+    def run(self, queue: SimpleQueue[int]) -> None:
+        """Fetch segments until the queue is empty or a stop is requested."""
+        try:
+            with self.part_path.open("r+b") as out:
+                while not self.stop.is_set():
+                    try:
+                        index = queue.get_nowait()
+                    except Empty:
+                        return
+                    self.fetch_segment(index, out)
+                    out.flush()
+                    self.done.record([index])
+        except StopRequestedError:
+            return
+        except Exception as exc:  # noqa: BLE001 - handed to the main thread to raise
+            self.error = exc
+            self.stop.set()
+        finally:
+            self.disconnect()
+
+    def disconnect(self) -> None:
+        """Close the connection; the next request opens a new one."""
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    def fetch_segment(self, index: int, out: BinaryIO) -> None:
+        """Write segment ``index`` into ``out``, retrying transient failures."""
+        self.pos, end = self.capture.segment(index)
+        failures = 0
+        while self.pos < end:
+            before = self.pos
+            try:
+                self.stream_range(end, out)
+            except (OSError, http.client.HTTPException) as exc:
+                self.disconnect()
+                failures = 0 if self.pos > before else failures + 1
+                if failures >= MAX_ATTEMPTS:
+                    msg = (
+                        f"{self.capture.remote_name} bytes {self.pos}-{end - 1}: {exc}"
+                    )
+                    raise DownloadError(msg) from exc
+                if self.stop.wait(RETRY_DELAY_SECONDS):
+                    raise StopRequestedError from exc
+
+    def stream_range(self, end: int, out: BinaryIO) -> None:
+        """Request ``[self.pos, end)`` and write what arrives, advancing ``self.pos``."""
+        if self.conn is None:
+            self.conn = http.client.HTTPSConnection(EMI_HOST, timeout=TIMEOUT_SECONDS)
+        headers = {"User-Agent": USER_AGENT, "Range": f"bytes={self.pos}-{end - 1}"}
+        self.conn.request("GET", self.capture.path, headers=headers)
+        response = self.conn.getresponse()
+        if response.status != HTTPStatus.PARTIAL_CONTENT:
+            response.close()
+            raise http_error(self.capture, response)
+        content_range = response.getheader("Content-Range", "")
+        if not content_range.endswith(f"/{self.capture.size}"):
+            response.close()
+            msg = (
+                f"{self.capture.remote_name}: server reports {content_range!r}, "
+                f"expected size {self.capture.size}"
+            )
+            raise DownloadError(msg)
+        view = memoryview(self.buf)
+        while self.pos < end:
+            if self.stop.is_set():
+                raise StopRequestedError
+            n = response.readinto(view[: min(CHUNK_SIZE, end - self.pos)])
+            if not n:
+                raise http.client.IncompleteRead(b"", end - self.pos)
+            _ = out.seek(self.pos)
+            _ = out.write(view[:n])
+            self.pos += n
+            self.progress.add(n)
+
+
+def prepare_part(
+    capture: Capture, part_path: Path, done: DoneLog, *, force: bool
+) -> set[int]:
+    """Make ``part_path`` full size and return the segments already finished."""
+    if force:
+        part_path.unlink(missing_ok=True)
+        done.path.unlink(missing_ok=True)
+    if not part_path.exists():
+        done.path.unlink(missing_ok=True)
+        finished: set[int] = set()
+    elif done.path.exists():
+        finished = done.load()
+    else:
+        # A .part from a single-connection run: everything before its end is valid.
+        written = part_path.stat().st_size
+        finished = {
+            i for i in range(capture.segment_count) if capture.segment(i)[1] <= written
+        }
+        done.record(finished)
+    with part_path.open("r+b" if part_path.exists() else "wb") as out:
+        _ = out.truncate(capture.size)
+    return finished
+
+
+def fetch(
     capture: Capture,
-    offset: int,
-) -> tuple[http.client.HTTPResponse, int]:
-    """Request ``capture`` from ``offset``; return the response and served offset."""
-    response = send_request(conn, capture, offset)
-    if response.status == HTTPStatus.PARTIAL_CONTENT:
-        return response, offset
-    if response.status == HTTPStatus.OK:
-        return response, 0
-    response.close()
-    raise http_error(capture, response)
-
-
-def stream_to_file(
-    response: http.client.HTTPResponse,
     part_path: Path,
-    offset: int,
-    total: int,
+    done: DoneLog,
+    finished: set[int],
+    connections: int,
 ) -> None:
-    """Write ``response`` into ``part_path`` from ``offset``, reporting progress."""
-    buf = bytearray(CHUNK_SIZE)
-    view = memoryview(buf)
-    received = offset
-    start = last_report = time.monotonic()
-
+    """Fetch every segment not in ``finished`` into ``part_path``."""
+    todo = [i for i in range(capture.segment_count) if i not in finished]
+    if not todo:
+        return
+    remaining = sum(end - start for start, end in map(capture.segment, todo))
+    check_disk_space(part_path.parent, remaining)
+    if finished:
+        log(f"  resuming: {human(capture.size - remaining)} already downloaded")
+    queue: SimpleQueue[int] = SimpleQueue()
+    for index in todo:
+        queue.put(index)
+    progress = Progress(capture.role, capture.size, capture.size - remaining)
+    stop = threading.Event()
+    workers = [
+        Worker(capture, part_path, progress, done, stop)
+        for _ in range(min(connections, len(todo)))
+    ]
+    # Daemon threads, so a second Ctrl-C or a stuck socket can't hold up the exit.
+    threads = [
+        threading.Thread(target=w.run, args=(queue,), daemon=True) for w in workers
+    ]
+    for thread in threads:
+        thread.start()
     try:
-        with response, part_path.open("r+b" if offset else "wb") as out:
-            _ = out.seek(offset)
-            _ = out.truncate()
-            while n := response.readinto(buf):
-                _ = out.write(view[:n])
-                received += n
-                now = time.monotonic()
-                if now - last_report >= REPORT_INTERVAL_SECONDS:
-                    last_report = now
-                    rate = human((received - offset) / (now - start))
-                    pct = 100.0 * received / total
-                    done = f"{human(received)} / {human(total)}"
-                    log(f"\r  {pct:5.1f}%  {done}  {rate}/s", end="")
-    except (OSError, http.client.HTTPException) as exc:
-        msg = f"{part_path.name}: transfer interrupted ({exc}); rerun to resume"
-        raise DownloadError(msg) from exc
-    finally:
+        while any(thread.is_alive() for thread in threads):
+            time.sleep(REPORT_INTERVAL_SECONDS)
+            progress.report()
+    except KeyboardInterrupt:
+        stop.set()
         log("")
+        deadline = time.monotonic() + STOP_GRACE_SECONDS
+        try:
+            for thread in threads:
+                thread.join(max(deadline - time.monotonic(), 0))
+        except KeyboardInterrupt:
+            pass
+        raise
+    errors = [w.error for w in workers if w.error is not None]
+    if errors:
+        log("")
+        raise errors[0]
+    progress.report(last=True)
+
+
+def download(
+    capture: Capture, data_dir: Path, *, force: bool, connections: int
+) -> None:
+    """Download ``capture`` into ``data_dir``, resuming any partial download."""
+    target = capture.local_path(data_dir)
+    part_path = target.with_name(target.name + ".part")
+    done = DoneLog(part_path.with_name(part_path.name + ".done"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    if is_complete(target, capture, force=force):
+        log(f"skip {capture.role}: {target} already complete")
+        return
+
+    log(
+        f"{capture.role}: {capture.url} -> {target} ({human(capture.size)}, {connections} connections)"
+    )
+    finished = prepare_part(capture, part_path, done, force=force)
+    fetch(capture, part_path, done, finished, connections)
+
+    missing = capture.segment_count - len(done.load())
+    actual = part_path.stat().st_size
+    if missing or actual != capture.size:
+        msg = f"{part_path}: {missing} ranges missing, {actual:,} bytes (expected {capture.size:,}); rerun"
+        raise DownloadError(msg)
+    _ = part_path.replace(target)
+    done.path.unlink()
+    log(f"  done: {target}")
 
 
 def is_complete(target: Path, capture: Capture, *, force: bool) -> bool:
@@ -186,51 +465,13 @@ def is_complete(target: Path, capture: Capture, *, force: bool) -> bool:
     raise DownloadError(msg)
 
 
-def resume_offset(part_path: Path, size: int, *, force: bool) -> int:
-    """Return the byte offset to resume from, discarding unusable partials."""
-    if force:
-        part_path.unlink(missing_ok=True)
-    offset = part_path.stat().st_size if part_path.exists() else 0
-    if offset > size:
-        part_path.unlink()
-        return 0
-    return offset
-
-
-def fetch(capture: Capture, target: Path, part_path: Path, offset: int) -> None:
-    """Stream the rest of ``capture`` from ``offset`` into ``part_path``."""
-    check_disk_space(target.parent, capture.size - offset)
-    log(f"{capture.role}: {capture.url} -> {target} ({human(capture.size)})")
-    if offset:
-        log(f"  resuming at {human(offset)}")
-    conn = http.client.HTTPSConnection(EMI_HOST, timeout=TIMEOUT_SECONDS)
-    try:
-        response, offset = open_stream(conn, capture, offset)
-        stream_to_file(response, part_path, offset, capture.size)
-    finally:
-        conn.close()
-
-
-def download(capture: Capture, data_dir: Path, *, force: bool) -> None:
-    """Download ``capture`` into ``data_dir``, resuming any partial download."""
-    target = capture.local_path(data_dir)
-    part_path = target.with_name(target.name + ".part")
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    if is_complete(target, capture, force=force):
-        log(f"skip {capture.role}: {target} already complete")
-        return
-
-    offset = resume_offset(part_path, capture.size, force=force)
-    if offset < capture.size:
-        fetch(capture, target, part_path, offset)
-
-    actual = part_path.stat().st_size
-    if actual != capture.size:
-        msg = f"{part_path}: {actual:,} bytes, expected {capture.size:,}; rerun"
-        raise DownloadError(msg)
-    _ = part_path.replace(target)
-    log(f"  done: {target}")
+def connection_count(text: str) -> int:
+    """Parse ``--connections``: a positive integer."""
+    value = int(text)
+    if value < 1:
+        msg = "must be at least 1"
+        raise argparse.ArgumentTypeError(msg)
+    return value
 
 
 def parse_args(argv: Sequence[str] | None = None) -> Args:
@@ -253,6 +494,13 @@ def parse_args(argv: Sequence[str] | None = None) -> Args:
         help="destination root (default: %(default)s)",
     )
     _ = parser.add_argument(
+        "-j",
+        "--connections",
+        type=connection_count,
+        default=DEFAULT_CONNECTIONS,
+        help="parallel connections per capture (default: %(default)s)",
+    )
+    _ = parser.add_argument(
         "-f",
         "--force",
         action="store_true",
@@ -267,7 +515,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     selected = [c for c in CAPTURES if not args.roles or c.role in args.roles]
     try:
         for capture in selected:
-            download(capture, args.data_dir, force=args.force)
+            download(
+                capture, args.data_dir, force=args.force, connections=args.connections
+            )
     except DownloadError as exc:
         log(f"error: {exc}")
         return 1
