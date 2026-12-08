@@ -285,6 +285,36 @@ SPCX  (stress, IPO)            no spin entry → H at 04:00 and 07:00 → 09:50 
 NXTT  (functional, LULD)       09:42:13 P (LUDP) → 5 extensions → 10:07:39 cross 15,082 sh @ 11.80 → T
 ```
 
+**Band vs. collar.** These are two different price ranges, used at different times:
+
+|                 | LULD band                                          | Auction collar                                          |
+| --------------- | -------------------------------------------------- | ------------------------------------------------------- |
+| What it limits  | Every trade during continuous trading              | The one price the reopening auction clears at           |
+| When it applies | While the stock trades normally                    | Only during a halt or pause, until the auction          |
+| Who sets it     | The LULD Plan, the same on every exchange          | The listing exchange (Nasdaq, for its own listings)     |
+| Built from      | Average trade price of the last 5 minutes ± tier % | Pause: the band that was hit. Halt: Nasdaq's last trade |
+| In ITCH         | No                                                 | Yes, in `J` messages                                    |
+
+A collar is a floor price and a ceiling price. The auction trades every share at one price: the price that matches
+the most shares. That price must be at least the floor and at most the ceiling. If it's above the ceiling or below the
+floor, the auction doesn't happen yet. The pause is extended by 5 minutes and the ceiling is raised (or the floor
+lowered), which "widens" the collar. Nasdaq can't just trade at the ceiling instead: if NXTT's sellers won't accept less
+than 11.80, trading at 9.60 would match no shares.
+
+The band comes first and the collar is built from it. For NXTT:
+
+```text
+continuous trading   LULD reference 8.31, Tier 2 ±10%            → band 7.48–9.14
+limit state          best bid stuck at the upper band, 9.14       → band frozen at 7.48–9.14
+15 s later           pause: no trading, so the band stops mattering
+collar               upper = frozen band 9.14 + 5% = 9.60, lower = the other band, 7.48
+auction              clears at 11.80 after 5 extensions           → new band built around 11.80
+```
+
+"Frozen" means the band stops being recalculated. Trades at 9.14 would otherwise pull the 5-minute average up, so the band
+would creep up with the price and the 15-second clock would never mean anything. The price the stock is stuck at during
+the limit state is the band, so the collar's reference is that same number.
+
 **Collars and extensions.** These come from Nasdaq's rules (Rule 4120, Rule 4753 and an SEC approval order of February
 2025), not the ITCH spec. Our captures agree with every number:
 
