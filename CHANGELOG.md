@@ -3,6 +3,26 @@
 This document is the one that would act as a marker for history of the changes that have been introduced to the project.
 The core goal is communication of this project as a lifetime.
 
+## 2026-12-07
+
+`scripts/itch_story/itch_story.py` now tells the Stock Trading Action (`H`) message (#24). Each `H` gives a symbol's
+trading state: Halted, Paused (LULD, Nasdaq-listed only), Quotation only, or Trading, plus an Appendix C reason. The
+script keeps every symbol's state for later messages. A symbol missing from the pre-opening spin starts halted when
+System hours begin, as the spec says. Every `H` in both captures (12,165 and 12,979) decodes and passes the checks.
+
+`scripts/itch_story/README.md` explains the spin, halts vs. pauses, the quote-only window and the reopening auction (halt
+cross), with examples from the captures: a news halt reopened by auction, a 25-minute LULD pause with five collar
+extensions, and an IPO. The collar and extension rules come from Nasdaq's rules, and the captures match every number.
+Some findings:
+
+- A pause on another exchange's listing arrives as `H` with no reason.
+- A halt or pause doesn't clear the book: adds and deletes keep arriving, and the only executions are the auction's
+  fills.
+- `H` doesn't always mean a change: the stress IPO got `H` twice.
+
+The LULD notes under `R` no longer say bands are wider near the open: they double only from 15:35. The walk now stops
+at the first Reg SHO (`Y`) message.
+
 ## 2026-12-04
 
 `scripts/itch_story/itch_story.py` now tells the Stock Directory (`R`) message, the second type of the day (#24). Each
