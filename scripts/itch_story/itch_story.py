@@ -492,32 +492,30 @@ class StockTradingAction:
         }
 
     def story(self, entry: StockDirectory, was: str | None, in_spin: bool) -> str:
-        listed = MARKET_CATEGORIES[entry.market]
-        story: list[str] = []
-        if in_spin:
-            story.append(
-                f"{self.symbol} can trade from the start of System hours."
-                if self.state == "T"
-                else f"{self.symbol} starts the day {TRADING_STATES[self.state][1]}."
-            )
-        elif self.state == "T":
-            story.append(f"{self.symbol} {self.resumes(was)}")
-        else:
-            story.append(f"{self.symbol} is {TRADING_STATES[self.state][1]}.")
+        story = [self.headline(was, in_spin)]
         if self.reason:
             story.append(
                 f"Reason {self.reason}: {TRADING_ACTION_REASONS[self.reason]}."
             )
-        if (
-            self.state == "H"
-            and not self.reason
-            and entry.market not in NASDAQ_LISTED
-            and not in_spin
-        ):
+        if not in_spin and self.may_be_other_markets_pause(entry):
             story.append(
-                f"Listed on {listed}: Nasdaq sends that market's LULD pauses as halts, so this may be one."
+                f"Listed on {MARKET_CATEGORIES[entry.market]}: Nasdaq sends that market's LULD pauses as halts, so this may be one."
             )
         return " ".join(story)
+
+    def headline(self, was: str | None, in_spin: bool) -> str:
+        if in_spin:
+            if self.state == "T":
+                return f"{self.symbol} can trade from the start of System hours."
+            return f"{self.symbol} starts the day {TRADING_STATES[self.state][1]}."
+        if self.state == "T":
+            return f"{self.symbol} {self.resumes(was)}"
+        return f"{self.symbol} is {TRADING_STATES[self.state][1]}."
+
+    def may_be_other_markets_pause(self, entry: StockDirectory) -> bool:
+        """A halt with no reason on a symbol listed elsewhere may be that market's LULD pause."""
+        unexplained_halt = self.state == "H" and not self.reason
+        return unexplained_halt and entry.market not in NASDAQ_LISTED
 
     @staticmethod
     def resumes(was: str | None) -> str:
@@ -562,27 +560,28 @@ class Story:
         return teller(header, msg)
 
     def system_event(self, header: Header, msg: memoryview) -> dict[str, object]:
-        if header.stock_locate != 0:
-            raise StoryError(
-                f"a System Event's Stock Locate is always 0, got {header.stock_locate}"
-            )
         code = read_alpha(msg, 11, 1)
-        if code not in SYSTEM_EVENTS:
-            raise StoryError(
-                f"unknown System Event code {code!r}. Read {SPEC} section 1.1."
-            )
-        if self.last_system_event is not None and DAILY_ORDER.index(
-            code
-        ) <= DAILY_ORDER.index(self.last_system_event):
-            day = " -> ".join(DAILY_ORDER)
-            raise StoryError(
-                f"System Event {code!r} arrived after {self.last_system_event!r}, but the day runs {day}"
-            )
+        self.check_system_event(header.stock_locate, code)
         self.last_system_event = code
         name, story = SYSTEM_EVENTS[code]
         if code == "S":
             story += self.end_of_spin()
         return {"event": code, "story": f"{name}. {story}"}
+
+    def check_system_event(self, locate: int, code: str) -> None:
+        """A System Event has locate 0, a known code and comes in the day's order."""
+        if locate != 0:
+            raise StoryError(f"a System Event's Stock Locate is always 0, got {locate}")
+        if code not in SYSTEM_EVENTS:
+            raise StoryError(
+                f"unknown System Event code {code!r}. Read {SPEC} section 1.1."
+            )
+        last = self.last_system_event
+        if last is not None and DAILY_ORDER.index(code) <= DAILY_ORDER.index(last):
+            day = " -> ".join(DAILY_ORDER)
+            raise StoryError(
+                f"System Event {code!r} arrived after {last!r}, but the day runs {day}"
+            )
 
     def end_of_spin(self) -> str:
         """The spec says a symbol missing from the pre-opening Trading Action spin starts System hours halted."""
